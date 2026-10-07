@@ -1,39 +1,62 @@
 # Troubleshooting
 
-## No frames / tools return empty / CLI commands time out
+## No frames / tools return nothing
 
-By far the most common issue, and almost always the same root cause:
+Almost always the same cause: **python-can's virtual bus exists only inside one Python process.** Two processes with the same `virtual` / `bus0` settings don't see each other.
 
-**`python-can`'s `virtual` interface backend does not reliably share bus state across separate OS processes** (this is especially consistent on Windows; less consistent but still not guaranteed on Linux). It's in-process Python state, not a real OS-level bus — a virtual bus created in one process's interpreter is invisible to another process's interpreter, even with identical `interface`/`channel` settings.
+- `peykan simulate` in one terminal and `peykan server` in another won't see each other's traffic.
+- A CLI command in a second terminal (`frames`, `obd-request`, `vin`, `uds-dtcs`, `fault`, ...) won't reach the simulator inside a running `peykan demo`.
 
-Practical implications:
-- `mcp-can simulate` in one terminal and `mcp-can server` in another **may not see each other's traffic**, even though both default to `virtual`/`bus0`.
-- Any one-shot CLI command (`frames`, `monitor`, `snapshot`, `obd-request`, `diag-request`, `fault`) run as its own process **will not** reach a simulator running in a different process either — the CLI command's own bus connection is just as isolated.
+Fixes:
+- Use `peykan demo` (simulator and server in one process), and drive it through MCP tools.
+- For CLI experiments, use commands that don't need a live bus (`decode`, `j1939-decode`, `dbc-info`, `log-info`, ...), or `peykan record --simulate` to capture a simulated drive and analyse the file.
+- On Linux, a `vcan0` SocketCAN interface is shared across processes: `PEYKAN_CAN_INTERFACE=socketcan PEYKAN_CAN_CHANNEL=vcan0`. The simulator refuses non-virtual interfaces unless `PEYKAN_SIMULATOR_ON_HARDWARE=true`.
 
-**Fix:** run the simulator and whatever needs to see its traffic in the **same process**. `mcp-can demo` does exactly this (simulator on a background thread, server in the foreground) and is the recommended way to actually see data flow. If you need the CLI to reach a `demo` process's simulator, you currently can't — there's no cross-process control channel except the ones purpose-built for it ([fault injection](Fault-Injection) uses one; general CLI commands don't). Either drive everything through the MCP tools of that same `demo` process, or accept that separate-process CLI commands won't see it.
+## A tool returns status "blocked"
 
-If you're on Linux and want real cross-process sharing, use `socketcan` with an actual `vcan0` interface instead of `virtual` — see [Docker and Deployment](Docker-and-Deployment#real-hardware--socketcan).
+The [transmit policy](Real-Hardware-and-Safety) refused it; the message says which setting is needed. On real hardware, reads need `PEYKAN_ALLOW_TRANSMIT=true`; clearing codes, resets, fault injection and replay also need `PEYKAN_ALLOW_WRITE_SERVICES=true`. With `PEYKAN_TRANSMIT_ALLOWLIST` set, the request ID (and the ID flow control goes out on) must be listed. `get_transmit_log` shows the policy and recent attempts.
 
-## Docker: dashboard/tools show no traffic
+## The simulator won't start: "Refusing to run the ECU simulator on interface ..."
 
-Same root cause as above, one level up. See [Docker and Deployment](Docker-and-Deployment) — both the single-container image's current `CMD` (two separate process invocations via shell `&`) and the compose setup (two separate containers) are subject to the same cross-process limitation.
+You've configured a real adapter. The simulator would flood a vehicle network with fake traffic, so it refuses. Use `peykan server` for real hardware, or `PEYKAN_SIMULATOR_ON_HARDWARE=true` for an isolated bench.
 
-## DBC missing / "No message named X found"
+## UDS / VIN requests time out
 
-Set `MCP_CAN_DBC_PATH`, or place `vehicle.dbc` in the working directory you're running `mcp-can` from. `dbc.py::load_dbc` is `lru_cache`d, so if you change the DBC file on disk mid-session, a long-running server won't pick up the change without a restart.
+- On the virtual bus: the simulator isn't in the same process (see the first section).
+- On a vehicle: the ignition must be on; check the bitrate (`PEYKAN_CAN_BITRATE`, usually 500000 for OBD); the ECU may use other IDs (`--request-id` / `--response-id`); some modules need a diagnostic session or security access first.
 
-## `streamable-http` transport fails immediately
+## Can't reach the server from another machine or container
 
-Your installed `mcp` package predates its support — the server logs a clear error and exits rather than crashing on a raw SDK traceback. Either set `MCP_CAN_MCP_TRANSPORT=sse`, or `pip install -U mcp` (staying below `2.0.0` — see [Installation](Installation) for why that upper bound exists).
+It listens on `127.0.0.1` by default. Use `--host 0.0.0.0` or `PEYKAN_MCP_HOST=0.0.0.0` (the Docker image already does). A request with a non-local `Host` header to a loopback server gets HTTP 421, which is the DNS-rebinding protection working.
 
-## `mcp-can fault <preset>` (or `obd-request`/`diag-request`) says "no ack"/times out
+## Browser-based client can't connect (CORS)
 
-Same root cause as the first section: the `fault`/`obd-request`/`diag-request` commands run as their own process and need a simulator sharing that same process's bus. If you started the simulator with `mcp-can demo` in another terminal, that's a different process — the command has nothing to talk to. Run these against a simulator in the *same* process, or drive the equivalent MCP tool (`activate_fault_scenario`/`send_obd_request`/`send_diagnostic_request`) through an MCP client connected to that `demo` process's server instead.
+Check `PEYKAN_CORS_ALLOW_ORIGINS`; the default `["*"]` suits local tools. If you narrowed it, the client's origin must be listed. See [Configuration](Configuration).
 
-## CORS / browser MCP client can't connect
+## `analyze_can_log` says the path is outside the log directory
 
-Check `MCP_CAN_CORS_ALLOW_ORIGINS` — see [Configuration](Configuration#cors-and-credentials). The default `["*"]` should work for most local tooling (MCP Inspector, etc.); if you've narrowed it to specific origins for a real deployment, make sure the connecting origin is actually in that list.
+MCP clients can only read files under `PEYKAN_LOG_DIR` (default: the server's working directory) and the bundled `sample`. Start the server from the folder holding your logs, or set `PEYKAN_LOG_DIR`. The CLI (`peykan log-info`) reads any path.
 
-## Docker networking
+## JSON output mixed with log lines
 
-Make sure port `6278` (the MCP server) is exposed/published from whatever container is running it — see the `docker run -p`/compose `ports` examples in [Docker and Deployment](Docker-and-Deployment).
+Logs go to stderr and data to stdout, so `peykan uds-dtcs > out.json` gives clean JSON. If you see log lines in a file, you redirected stderr too (`2>&1`).
+
+## Ollama: slow, stuck on "working...", or "No Response from Model"
+
+- Turn thinking off in `ollmcp` with `/tm`; with thinking on, `ollmcp` sometimes drops the tool call and replies take 20–60 s.
+- Use a model with tool support that fits in GPU memory (`qwen3:8b` is a good start).
+- Check `ollama ps` while it answers: on laptops with two GPUs, Ollama may pick the integrated one. Set `OLLAMA_VULKAN=0` and `OLLAMA_CONTEXT_LENGTH=8192`, then fully restart Ollama.
+
+See [Connecting MCP Clients](Connecting-MCP-Clients#ollama-local-models).
+
+## Installing next to another MCP tool fails or breaks it
+
+Peykan needs the `mcp` 2.x SDK (`>=2.1.1`). A tool pinned to `mcp` 1.x can't share an environment with it; install one of them in its own virtual environment (or with `pipx`).
+
+## Upgraded from mcp-can and settings are ignored
+
+Rename `MCP_CAN_*` variables to `PEYKAN_*`. Environment variables with the old prefix still work, but `.env` file keys aren't migrated. See [Configuration](Configuration#old-variable-names).
+
+## The DBC changed but the server shows old signals
+
+`load_dbc` is cached; restart the server after editing the DBC.

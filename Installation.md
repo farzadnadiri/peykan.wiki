@@ -1,48 +1,71 @@
 # Installation
 
-## Prerequisites
-- Python 3.10+ (the codebase uses `X | None` union syntax, which requires it)
-- (Optional) Docker / Docker Compose — see [Docker and Deployment](Docker-and-Deployment)
-- (Optional) [Ollama](https://ollama.com) if you want a local LLM backend to talk to the server
+## Requirements
+- Python 3.10 or newer (tested on 3.10–3.13)
+- Optional: Docker, see [Docker and Deployment](Docker-and-Deployment)
+- Optional: a CAN adapter, see [Real Hardware and Safety](Real-Hardware-and-Safety)
 
-## Install from source
+## From PyPI
 
 ```bash
-git clone https://github.com/farzadnadiri/MCP-CAN.git
-cd MCP-CAN
-pip install -r requirements.txt
-pip install -e .
+pip install peykan
 ```
 
-This installs the `mcp-can` console script (defined in `pyproject.toml` as `mcp-can = mcp_can.cli:app`).
+This installs the `peykan` command. For serial/USB adapters that use slcan (CANable, USBtin, ...), add the `serial` extra:
 
-### Dependencies
+```bash
+pip install "peykan[serial]"
+```
 
-From `pyproject.toml`:
+To run it without installing into your current environment: `pipx run peykan demo` or `uvx peykan demo`.
 
-| Package | Purpose |
+Peykan uses the `mcp` 2.x SDK, so it can share an environment with other current MCP tools (for example `ollmcp`).
+
+## From source
+
+```bash
+git clone https://github.com/farzadnadiri/peykan.git
+cd peykan
+pip install -e ".[dev]"
+```
+
+`.[dev]` adds pytest, ruff, mypy, build and twine; see [Development and Testing](Development-and-Testing).
+
+## What gets installed
+
+| Package | Used for |
 |---|---|
-| `python-can` | CAN bus abstraction (virtual backend by default, SocketCAN optionally) |
-| `cantools` | DBC loading, encoding, decoding |
-| `mcp` (pinned `>=1.7.0,<2.0.0`) | MCP server SDK (`FastMCP`) — the `<2.0.0` pin exists because `mcp` 2.0 removed the `fastmcp` API this project is built on |
-| `httpx-sse` | SSE client support |
-| `typer` | CLI framework |
-| `pydantic` / `pydantic-settings` | Structured tool output, env-based settings |
-| `uvicorn` | ASGI server underneath FastMCP |
-| `rich` | Colorized CLI tables/logging |
+| `python-can` | Bus access: the built-in virtual bus, log file readers/writers, and real adapters |
+| `cantools` | DBC loading, encoding and decoding |
+| `can-isotp` | ISO-TP transport (multi-frame messages) for UDS and the OBD VIN |
+| `udsoncan` | UDS client |
+| `mcp` (`>=2.1.1,<3`) | MCP server SDK (`MCPServer`) |
+| `typer`, `rich` | CLI and colour output |
+| `pydantic`, `pydantic-settings` | Typed tool results and `PEYKAN_*` settings |
+| `uvicorn` | HTTP server for the SSE / streamable HTTP transports |
 
-## Development install
+The package also bundles a sample DBC (`vehicle.dbc`) and a 30-second sample drive recording (`sample_drive.asc`), so it works from any directory.
 
-For running tests/lint yourself, see [Development and Testing](Development-and-Testing) — it adds `pytest`, `ruff`, and `mypy` on top of the above.
-
-## Verifying the install
+## Check the install
 
 ```bash
-mcp-can --help
+peykan --help
+peykan log-info sample
 ```
 
-should list `simulate`, `server`, `demo`, `frames`, `decode`, `monitor`, `snapshot`, `dbc-info`, `obd-request`, `diag-request`, `fault`. If that works, head to [Quickstart](Quickstart).
+The second command analyses the bundled recording and should report 2563 frames over 30 s. Next: [Quickstart](Quickstart).
+
+## Upgrading from mcp-can
+
+This project was published as `mcp-can` before 0.2.0.
+
+```bash
+pip uninstall mcp-can
+pip install peykan
+```
+
+Rename `MCP_CAN_*` environment variables to `PEYKAN_*`. Old names and the `mcp-can` command still work for now, with a deprecation warning.
 
 ## Windows note
 
-If your checkout lives under a cloud-synced folder (OneDrive, Dropbox, etc.), `pip install -e .` or `git` commands can fail with odd `FileNotFoundError`/`Permission denied` errors — that's the sync client interfering with the filesystem. Pause sync for that folder, or work from a local (non-synced) path.
+If the checkout lives in a cloud-synced folder (OneDrive, Dropbox), `pip install -e .` or `git` can fail with odd `FileNotFoundError` / `Permission denied` errors caused by the sync client. Pause syncing for that folder or work from a local path.

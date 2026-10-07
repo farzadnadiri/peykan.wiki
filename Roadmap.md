@@ -1,46 +1,46 @@
 # Roadmap
 
-An informal snapshot of what's shipped and what's likely next, organized by theme. Not a commitment or a timeline — pick items up as they're useful. Check [CHANGELOG.md](https://github.com/farzadnadiri/MCP-CAN/blob/main/CHANGELOG.md) for what's actually landed and when.
+What has shipped and what's likely next. Not a commitment or a timeline; see [CHANGELOG.md](https://github.com/farzadnadiri/peykan/blob/main/CHANGELOG.md) for what landed when.
 
 ## Shipped
 
-- Structured MCP tool output (typed Pydantic models), `streamable-http` transport option, `duration_s`/`timeout_s` capping
-- Persistent frame history buffer backing passive-listening tools + dashboard (replacing a fresh-listener-per-call design that dropped frames)
-- `get_vehicle_snapshot` tool — one-call overview of every signal's last known value
-- UDS-style diagnostic responder + `send_diagnostic_request`/`diag-request`, OBD-II exposed as an MCP tool (`send_obd_request`) alongside the pre-existing CLI-only version
-- Correlated, plausible signal generation (RPM/throttle/speed/temp/fuel move together, not independently random) — see [Architecture](Architecture)
-- Named fault-injection scenarios with real DTC encoding — see [Fault Injection](Fault-Injection)
-- `logging` throughout (replacing bare `print()`), `/healthz`, CORS made configurable with a safer credentials default
-- Read-only live dashboard
-- `CONTRIBUTING.md`, `CHANGELOG.md`, this wiki
+**0.2.0, as Peykan** (published as `mcp-can` until then)
+- `mcp` 2.x SDK; SSE, streamable HTTP and stdio transports all verified
+- Listens on `127.0.0.1` by default, with DNS-rebinding protection
+- Five MCP prompts and server instructions aimed at small local models
+- UDS over ISO-TP (VIN, DIDs, DTCs with status, clearing) with a simulated engine ECU that keeps DTC history
+- J1939 multi-packet transport (BAM) and per-ECU DM1 reporting
+- Recorded log analysis, signal extraction, replay and recording; a bundled sample drive
+- Real-hardware support with a read-only-by-default transmit policy, ID allowlist and audit log
+- Seven fault scenarios with state effects consistent across DBC, J1939, OBD and UDS
+- Battery voltage throughout; live OBD Mode 01 values; OBD replies matched to their request
 
-## Likely next — LLM/MCP ergonomics
+**0.1.x, as mcp-can**
+- J1939 support; fault injection; correlated driving model; realistic cabin and airbag signals
+- Typed tool output, frame-history buffer, vehicle snapshot, live dashboard
+- IDs accepted as hex strings and J1939 acronyms
 
-- **`@mcp.prompt()`** — a guided prompt (e.g. "diagnose vehicle health," walking an LLM through `read_can_frames`/`get_vehicle_snapshot` → `decode_can_frame` → `send_diagnostic_request`). The `prompt` primitive is currently unused entirely.
-- **Queryable DBC resource templates** (`dbc://message/{name}`, `dbc://signal/{name}`) so a client can look up one signal without fetching the entire `dbc_info` dump.
-- **Resource links from tool results** — e.g. `decode_can_frame` linking to the relevant `dbc://message/{name}` resource, once the above exists.
-- **Elicitation before destructive diagnostic actions** — confirm before sending `RESET_ECU`/`WRITE_MEMORY` service IDs through `send_diagnostic_request`, now that the diagnostic responder exists to make this meaningful.
-- **`stdio` transport verification** — `Settings.mcp_transport` already types `stdio` as an option; confirm it's actually exercised/working end-to-end (e.g. as a Claude Desktop-style local subprocess config), not just accepted by the type.
+## Likely next: AI ergonomics
 
-## Likely next — automotive realism
+- **A smaller tool set for small models**, e.g. `--tools basic` exposing only snapshot, OBD, DTCs and faults. 22 tools is a lot for an 8B model.
+- **Queryable DBC resources** (`dbc://message/{name}`, `dbc://signal/{name}`) instead of one full dump.
+- **Confirmation (elicitation) before write services**, on clients that support it.
+- **Dashboard upgrades**: signal trend graphs, a fault selector, and a feed of MCP tool calls as they happen.
 
-- **OBD Mode 01 wired to live state** — coolant temp/speed/fuel-level PIDs are currently hardcoded constants (see [Diagnostics and OBD-II](Diagnostics-and-OBD)), not connected to the correlated driving state the DBC-based signals already use.
-- **Broader DTC storage** — fault presets currently carry their own fixed DTC list; a general settable DTC list independent of a named preset (e.g. via a dedicated tool/CLI command) would round this out.
-- Bigger/lower-priority: J1939 support (different addressing/DBC conventions — commercial-vehicle audience), CAN FD (`bus.py::make_bus` would need `fd=True`; nothing currently needs >8-byte frames), multi-bus/gateway simulation (real architecture change). None of these are near-term.
+## Likely next: protocols and realism
 
-## Likely next — production hardening
+- **More fault scenarios** that combine symptoms (e.g. a coolant leak that slowly overheats).
+- **UDS**: 29-bit and extended addressing, more DIDs, ReadDTCInformation sub-functions beyond status-mask reads.
+- **J1939**: RTS/CTS transport, DM2 (previously active DTCs), address claim.
+- **CAN FD** support once a use case needs >8-byte classic frames.
 
-- **Optional bearer-token auth** (`Settings.api_token`, off by default) — the right-sized auth story for an educational/prototyping project; skip full OAuth2/OIDC unless a concrete multi-tenant hosting need appears (the existing OAuth-discovery routes are stubs purely to stop MCP Inspector's auth probing from blocking, not real auth).
-- **Basic rate limiting** — a natural follow-on to the existing `duration_s` cap, same underlying "don't let one client tie up resources indefinitely" concern.
-- **SocketCAN/real-hardware guide** — `can_interface`/`can_channel` already pass through to real interfaces (see [Docker and Deployment](Docker-and-Deployment#real-hardware--socketcan)), but there's no dedicated walkthrough or test for it yet.
-- **Tool-call metrics** alongside the existing `/healthz` — skip a Prometheus dependency unless there's real demand.
+## Likely next: hardware and deployment
 
-## Likely next — project polish
+- **Field verification on real vehicles** across makes, and adapter-specific notes from that.
+- **Optional bearer-token authentication** for servers exposed beyond localhost.
+- **PyPI trusted publishing** instead of a stored token.
+- **MCP registry listings** under the new name.
 
-- **Fix the single-container Dockerfile / compose cross-process mismatch** — see the callout in [Docker and Deployment](Docker-and-Deployment). The single Dockerfile should run `mcp-can demo` as one process; compose should either provision a shared `vcan0` or collapse to one combined service.
-- **Verify the PyPI release pipeline** actually works end-to-end (no tag has been pushed yet) — a verification task before it's a fix task.
-- **A real integration test** running simulator + server together in-process (the `demo` command's own pattern) plus an end-to-end MCP tool-call test via a test client, extending the existing `test_server_app.py`/`test_cli.py` patterns.
+## Deliberately not planned
 
-## Explicitly deprioritized for now
-
-Full OAuth2/OIDC, OpenTelemetry tracing/metrics, J1939, CAN FD — all listed above as "not near-term" for the same reason: disproportionate scope/maintenance for this project's current size and educational/prototyping audience. Revisit if real demand shows up.
+Full OAuth2/OIDC, OpenTelemetry, and certified-tool features (flashing, coding): out of proportion to an educational / prototyping project. Revisit if there's real demand.

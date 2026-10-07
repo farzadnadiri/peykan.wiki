@@ -3,91 +3,80 @@
 ## Layout
 
 ```
-src/mcp_can/
-  bus.py               python-can helpers (make_bus, read_frames, shutdown_bus)
-  dbc.py                DBC loading/decoding (load_dbc, decode_frame, signal_int)
-  obd.py                OBD-II (SAE J1979) request/response + DTC encode/decode
-  diagnostics.py        UDS-style diagnostic service/response-code logic
-  config.py             env settings (MCP_CAN_*) + logging setup
-  models.py             internal bus-layer dataclass (Frame)
-  cli.py                Typer CLI, mirrors the MCP tool surface
+src/peykan/
+  bus.py            python-can helpers (make_bus, read_frames, shutdown_bus)
+  dbc.py            DBC loading/decoding
+  obd.py            OBD-II requests/responses, PID decoding, DTC encode/decode, reply matching
+  diagnostics.py    the DBC's UDS-style protocol (service IDs, read/write classification)
+  j1939.py          J1939: 29-bit IDs, PGN/SPN catalog, DM1, Request PGN, BAM transport
+  uds.py            UDS over ISO-TP client helpers, DID/DTC/VIN decoding
+  logs.py           log loading, analysis, signal series, replay, recording
+  safety.py         transmit policy + audit log (TransmitGuard, GuardedBus)
+  parsing.py        int/hex ID and payload parsing shared by tools and CLI
+  config.py         PEYKAN_* settings + logging (to stderr)
+  models.py         internal Frame dataclass
+  cli.py            Typer CLI
+  data/             vehicle.dbc (sample DBC), sample_drive.asc (sample recording)
   simulator/
-    runner.py            SimThread, OBDResponderThread, DiagnosticResponderThread, run_simulator()
-    state.py              correlated driving-dynamics state (VehicleState, tick())
-    faults.py             named fault-injection presets + activation protocol
-    profiles.py           DEFAULT_PROFILE: which messages SimThread sends, how often
+    state.py        the driving + cabin model (DrivingState, tick(), CORRELATED_SIGNALS)
+    faults.py       fault presets, FaultState, activation protocol
+    runner.py       SimThread, OBD/DBC-diagnostic responders, run_simulator()
+    j1939_runner.py J1939 broadcasters, Request PGN responder, DM1 (with BAM)
+    uds_ecu.py      engine ECU answering UDS and OBD Mode 09 over ISO-TP
+    profiles.py     which DBC messages are sent and how often
   server/
-    fastmcp_server.py     MCP tools/resources + dashboard routes
-    schemas.py             Pydantic models for MCP tool structured output
-    live_state.py          background bus listener backing the dashboard + passive tools
+    mcp_server.py   MCP tools, routes, build_http_app(), main()
+    prompts.py      server instructions + MCP prompts
+    schemas.py      Pydantic result models
+    live_state.py   background bus listener: frame history + signal snapshot
     templates/dashboard.html
-vehicle.dbc              sample CAN database (incl. a UDS-like diagnostic schema)
 ```
 
-## Everything talks over one CAN bus
+Protocol modules (`obd`, `j1939`, `uds`, `logs`, `diagnostics`) know nothing about MCP or the CLI; the server and CLI are thin layers over them.
 
-There is no shared Python state between the simulator and the server/CLI — they only communicate by sending and receiving actual CAN frames on a bus (virtual by default via `python-can`'s `virtual` backend, or real hardware/SocketCAN). This is a deliberate simplicity choice: it means the simulator, server, and CLI can each be swapped for a different implementation without the others knowing.
+## Everything talks over a CAN bus
 
-The corollary: **`python-can`'s virtual backend does not reliably share bus state across separate OS processes** (this is especially true on Windows). Every command that needs to see live traffic — `frames`, `monitor`, `snapshot`, `obd-request`, `diag-request`, `fault`, and the MCP server's tools — only works against a simulator sharing the *same process*. `mcp-can demo` runs the simulator in a background thread of the same process as the server specifically to route around this. See [Troubleshooting](Troubleshooting).
+The simulator, server and CLI share no Python state: they communicate only by sending and receiving CAN frames (the virtual bus by default, or a real adapter). Fault activation is a control frame; OBD, UDS and J1939 requests are real requests.
 
-## One bus listener instance per thread — a real bug, now a rule
+The consequence: **python-can's virtual bus only exists inside one Python process.** Anything that needs to see the simulator's traffic must run in the same process, which is why `peykan demo` (and the Docker image) run simulator and server together. See [Troubleshooting](Troubleshooting).
 
-A single `python-can` `Bus` instance's `recv()` queue is consumed once per message: if two threads call `.recv()` on the *same* instance, incoming frames are silently split between them rather than each thread seeing every frame. This was a real, previously-shipped bug (the diagnostic responder and OBD responder would work or not depending on which thread happened to dequeue a given frame first). The fix — and now a hard rule in this codebase — is that every listener thread gets its **own** `make_bus(...)` instance. Look at `run_simulator()` in `runner.py` for the pattern: `SimThread`s share a bus instance for *sending* (sending is unaffected — only concurrent `recv()` calls collide), but `OBDResponderThread`, `DiagnosticResponderThread`, and `FaultListenerThread` each get a dedicated instance.
+## One bus instance per listener
 
-## Simulator (`simulator/runner.py`)
+A python-can `Bus` instance hands each received frame to one `recv()` call. Two threads reading the same instance silently split the traffic between them; this was a real shipped bug. Rule: every listener thread gets its **own** `make_bus()` instance (see `run_simulator()`); sharing an instance only for sending is fine.
 
-Four kinds of background thread, all started from `run_simulator()`:
+## The simulated vehicle
 
-- **`SimThread`** — one per DBC message in `profiles.py::DEFAULT_PROFILE` (`ENGINE_STATUS`, `ABS_STATUS`, `AIRBAG_STATUS`, `BODY_STATUS`), each on its own period. For every signal in its message, in priority order:
-  1. an active [fault-injection](Fault-Injection) override, if any
-  2. a [correlated](#correlated-driving-state) value, if the signal has one
-  3. otherwise, an independent random draw within the signal's declared range
+`simulator/state.py` holds one `DrivingState`, advanced every 200 ms by a pure `tick()` function:
 
-  Every value — from any of the three sources — passes through `_clamp_to_encodable()` before `Message.encode()`, because a signal's *declared* DBC range and what its *bit width* can actually encode aren't always the same thing (see the callout below). Random draws were always safe here; correlated/override values weren't, until this clamp was added.
+- **Driving:** throttle wanders, RPM and speed follow it with first-order lag, the engine warms toward 85 °C, fuel slowly drops, the battery charges to about 14.2 V while running.
+- **Cabin and environment:** ambient light drifts (headlights follow it, and rain); rain comes and goes (wipers follow it and speed); cabin temperature settles to a 21.5 °C setpoint; doors auto-lock above 15 km/h; whether a passenger is aboard is chosen once per run.
 
-- **`OBDResponderThread`** — answers OBD-II (SAE J1979) requests on `OBD_BROADCAST_ID` (`0x7DF`). See [Diagnostics and OBD-II](Diagnostics-and-OBD).
-- **`DiagnosticResponderThread`** — answers the UDS-style `DIAGNOSTIC_REQUEST` frame vehicle.dbc defines, from all four simulated ECUs. See [Diagnostics and OBD-II](Diagnostics-and-OBD).
-- **`FaultListenerThread`** — listens for scenario-activation control frames and updates the shared `FaultState`. See [Fault Injection](Fault-Injection).
+`CORRELATED_SIGNALS` maps **every** DBC signal to a function of that state, and a test fails if a broadcast signal is left out. Unmodelled signals used to be random per frame, which made a car at 60 km/h report crashes and open doors.
 
-### A declared range isn't always an encodable range
+From that state:
+- `SimThread` (one per DBC message, `profiles.py`) encodes `ENGINE_STATUS` 50 ms, `ABS_STATUS` 100 ms, `AIRBAG_STATUS` 200 ms, `BODY_STATUS` 500 ms. Per signal: fault override first, then the state function. Values are clamped to what the signal's bit width can encode, because a declared DBC range isn't always reachable (`ENGINE_TEMP` declares 127.5 but 8 bits at scale 0.5 / offset -40 stop at 87.5).
+- `OBDResponderThread` answers Mode 01/03/09 from the same state.
+- `UdsEcuThread` answers UDS and the VIN over ISO-TP, with live DIDs from the state.
+- The J1939 threads broadcast PGNs from the same state.
 
-`ENGINE_TEMP` is defined in `vehicle.dbc` as 8 bits, scale `0.5`, offset `-40`, with a declared range of `-40..127.5`. But 8 bits only has 256 raw values (0–255), so the actual encodable ceiling is `255*0.5-40 = 87.5` — the declared `127.5` maximum is not reachable at all. `cantools`' `Message.encode()` raises rather than clamping, and this bit the correlated-state feature directly: its warm-engine target used to be `90.0`, which is above the real ceiling, so `ENGINE_STATUS` frames silently failed to encode (caught by a broad `except Exception`, so the simulator kept running — but that message effectively stopped being sent). `state.py::ENGINE_TEMP_MAX_C` documents the real ceiling, and `SimThread._clamp_to_encodable()` now guards every correlated/override value generically, so this class of bug can't recur for a future signal.
+[Fault presets](Fault-Injection) apply their `state_effect` to a copy of the state before any of these read it, so a fault is consistent across all protocols.
 
-## Correlated driving state (`simulator/state.py`)
+## Server
 
-Without this, every signal is an independent random draw each tick — `ENGINE_SPEED` and `THROTTLE_POSITION` have no relationship, which doesn't read as a moving vehicle. `VehicleState` runs a small background loop (`tick_s=0.2` by default) advancing a `DrivingState` dataclass (`throttle_pct`, `rpm`, `speed_kph`, `engine_temp_c`, `fuel_pct`) with simple first-order-lag dynamics — `tick()` is a pure function (state in, state out), so it's fully unit-testable without any threading.
+- **`live_state.py::LiveState`**: one background listener per server process, keeping a time-windowed frame history (`frames_since()`) and the last value of every DBC and J1939 signal (`snapshot()`). Passive tools and the dashboard read from it, so they return immediately and never lose frames between calls.
+- **`mcp_server.py::create_app()`** builds an `MCPServer` (mcp 2.x SDK) with the instructions and prompts from `prompts.py`, registers the tools, the DBC resource and the HTTP routes, and creates one `TransmitGuard`.
+- **`build_http_app()`** returns the ASGI app for the SSE or streamable-HTTP transport with CORS and, on loopback, DNS-rebinding protection; **`main()`** serves it with uvicorn, or runs stdio.
+- MCP 2.x runs sync tools on worker threads, so blocking bus waits don't stall the event loop.
 
-`CORRELATED_SIGNALS` maps DBC signal names to functions of that state:
-- `ENGINE_SPEED`/`ENGINE_LOAD` track throttle
-- `WHEEL_SPEED_FL/FR/RL/RR` track a common vehicle speed with small independent jitter per wheel
-- `FUEL_LEVEL` only decreases
-- `ENGINE_TEMP` warms toward an operating-temperature target over ~60s
+## Two kinds of tools
 
-Signals with no entry in `CORRELATED_SIGNALS` (doors, seatbelts, crash/fault flags, wipers, etc.) keep using `SimThread`'s independent random draws — they're discrete/situational, not driving-dynamics signals with an obvious relationship to throttle/speed/rpm.
+- **Passive** (`read_can_frames`, `filter_frames`, `monitor_signal`, `get_vehicle_snapshot`, `read_j1939_dtcs`): read `LiveState`, never open a bus.
+- **Request/response** (OBD, UDS, J1939 request, DBC diagnostics, faults, replay): open a short-lived bus, wrap it with `guard.wrap(bus, purpose, write=...)`, send, wait for the matching reply, and shut the raw bus down in `finally`. Timeouts are capped by `PEYKAN_MAX_DURATION_S`.
 
-## Fault injection (`simulator/faults.py`)
+## Safety layer
 
-See the dedicated [Fault Injection](Fault-Injection) page.
+`safety.py::TransmitGuard` decides per frame: is transmitting allowed on this interface, is this a write service, is the ID allowlisted. It records every attempt. `GuardedBus` is a real `can.BusABC` subclass (can-isotp refuses anything else), whose `send` goes through the guard, so frames sent by libraries (ISO-TP flow control) are covered too. See [Real Hardware and Safety](Real-Hardware-and-Safety).
 
-## Server (`server/`)
+## Logs
 
-- **`live_state.py::LiveState`** — one continuously-running background listener per server process (started once in `create_app()`), maintaining:
-  - a time-windowed deque of raw frames (`frames_since()`) backing `read_can_frames`/`filter_frames`/`monitor_signal`
-  - a "last known value per signal" map (`snapshot()`) backing `get_vehicle_snapshot` and the dashboard's SSE stream
-
-  This replaced an earlier design where each of those tools opened a *fresh* bus listener per call — which meant frames sent between calls were simply lost, and (per the rule above) a listener could have frames stolen by a competing one on the same bus instance. Passive tools are now instant (served from the buffer) rather than blocking for `duration_s`.
-
-- **`fastmcp_server.py::create_app()`** — registers all MCP tools/resources (see [MCP Tools Reference](MCP-Tools-Reference)), the `/dashboard` and `/dashboard/stream` routes, `/healthz`, and OAuth-discovery stub routes (so MCP Inspector's auth probing doesn't block). Also patches `FastMCP.sse_app` to add CORS middleware — see [Configuration](Configuration) for how origins/credentials are controlled.
-
-- **`server/schemas.py`** — every tool's return type is a Pydantic `BaseModel` here, not an ad-hoc dict; FastMCP derives each tool's `outputSchema`/`structuredContent` from these.
-
-## CLI (`cli.py`)
-
-A Typer app that mirrors most of the MCP tool surface as direct commands (`frames`, `decode`, `monitor`, `snapshot`, `dbc-info`, `obd-request`, `diag-request`, `fault`), plus process-management commands (`simulate`, `server`, `demo`). Each data command opens its own short-lived bus connection — same cross-process caveat as everything else (see above).
-
-## Request/response vs. passive-listening tools
-
-Two shapes recur throughout the codebase, and matter if you're adding a new tool (see [Development and Testing](Development-and-Testing)):
-
-- **Passive-listening** (`read_can_frames`, `filter_frames`, `monitor_signal`, `get_vehicle_snapshot`): read from `LiveState`'s buffer, return near-instantly, never open a bus connection themselves.
-- **Request/response** (`send_obd_request`, `send_diagnostic_request`, `activate_fault_scenario`): genuinely need to send a frame and wait for a specific reply, so they open their own short-lived `make_bus()` instance and always `shutdown_bus()` in a `finally`. `duration_s`/`timeout_s` on these is capped by `Settings.max_duration_s` either way.
+`logs.py` loads a file through python-can's `LogReader` (cached by path, size and mtime), sorts by time, and analyses it in one pass: per-ID timing, per-(signal, message) statistics, OBD Mode 03 codes and DM1 codes through a `TransportReassembler`. `LogReplayer` replays with original spacing; `record_bus` writes with `can.Logger`. See [Recorded CAN Logs](Recorded-CAN-Logs).

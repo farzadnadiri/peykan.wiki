@@ -1,83 +1,65 @@
 # Quickstart
 
-## Simulator + server, one process (recommended)
+## 1. Start a simulated vehicle and the MCP server
 
 ```bash
-mcp-can demo --port 6278
+peykan demo
 ```
 
-This runs the ECU simulator and MCP server in the same process, which matters: `python-can`'s virtual backend doesn't reliably share bus state across separate OS processes (especially on Windows), so `demo` exists specifically to work around that. See [Troubleshooting](Troubleshooting) for the full explanation.
+You should see:
 
-## Simulator + server, two processes
+```
+INFO  Starting Peykan server on 127.0.0.1:6278 (transport=sse)
+INFO  Dashboard:    http://localhost:6278/dashboard
+INFO  MCP endpoint: http://localhost:6278/sse
+```
 
-Works if your platform's virtual-bus sharing cooperates (more likely on Linux):
+`demo` runs the simulator and the server in one process. That matters: the virtual CAN bus only exists inside one Python process, so a separately started `peykan simulate` would be invisible to the server (see [Troubleshooting](Troubleshooting#no-frames--tools-return-nothing)).
+
+The server listens on `127.0.0.1` only. Use `--host 0.0.0.0` if other machines need to reach it (the tools have no authentication).
+
+## 2. Look at the dashboard
+
+Open `http://localhost:6278` (it redirects to `/dashboard`): live signal values grouped by message, and recent frames. See [Dashboard](Dashboard).
+
+## 3. Connect an AI client
+
+Point any MCP client at `http://localhost:6278/sse`. Setup for Claude Desktop, VS Code, Cursor, Windsurf, MCP Inspector and Ollama is in [Connecting MCP Clients](Connecting-MCP-Clients).
+
+Things to ask:
+- "What's the latest vehicle speed and coolant temperature?"
+- "Read the VIN and any stored trouble codes."
+- "Activate the misfire fault, then diagnose the vehicle."
+- "Analyse the sample log and tell me what happened."
+
+Or use the built-in prompts: `diagnose_vehicle`, `explain_dtc`, `trip_summary`, `fault_drill`, `analyze_log`.
+
+## 4. Try the CLI
+
+The CLI commands that talk to the bus need a simulator in the same process (see above), so the easiest way to experiment from a terminal is with commands that don't, or through the MCP server. These work anywhere:
 
 ```bash
-# Terminal A
-mcp-can simulate
-
-# Terminal B
-mcp-can server --port 6278
+peykan dbc-info ENGINE_STATUS                          # the DBC's messages and signals
+peykan decode 0x100 "e8 03 a0 32 32 c8 8d 00"          # decode one frame
+peykan j1939-decode 0x0CF00400 "00 00 00 20 4e 00 00 00"
+peykan j1939-pgns                                      # the J1939 catalog
+peykan fault list                                      # the fault scenarios
+peykan log-info sample                                 # analyse the bundled recording
+peykan log-signal sample BATTERY_VOLTAGE               # one signal over time
 ```
 
-## Try it from the CLI
-
-With either setup running:
+To record your own simulated drive with a fault in it:
 
 ```bash
-mcp-can frames --seconds 2                                    # raw frames as JSON
-mcp-can decode 0x100 "01 02 03 04 05 06 07 08"                 # decode one frame (table by default, --json for scripting)
-mcp-can dbc-info                                                # every message/signal in vehicle.dbc
-mcp-can monitor ENGINE_SPEED --seconds 3                        # watch one signal live
-mcp-can snapshot --seconds 1                                    # latest value of every signal seen
-mcp-can obd-request --service 0x01 --pid 0x0D                   # OBD-II vehicle speed
-mcp-can diag-request --service-id 0x22 --parameter-id 0x05      # UDS-style READ_DATA_BY_ID
-mcp-can fault overheat                                          # force the overheat scenario
-mcp-can fault clear                                              # clear it
+peykan record my_drive.asc --simulate --seconds 30 --fault misfire --fault-at 15
+peykan log-info my_drive.asc
 ```
 
-Full command reference: [CLI Reference](CLI-Reference).
-
-## View the live dashboard
-
-With `demo` (or `server`) running, open `http://localhost:6278/dashboard` — see [Dashboard](Dashboard).
-
-## Connect an MCP client
-
-### MCP Inspector (no host needed)
-
-```bash
-npx @modelcontextprotocol/inspector
-```
-
-Connect to `http://localhost:6278/sse`, then list/call tools directly. Good for exploring the tool surface before wiring up a real LLM host.
-
-### Ollama (local LLM)
-
-1. `ollama serve` and `ollama pull llama3`
-2. Run `mcp-can demo` (above)
-3. Point your MCP-capable host at `http://localhost:6278/sse`, with its model endpoint set to `http://localhost:11434` (model `llama3`)
-4. Prompt it: *"Monitor ENGINE_SPEED for 5 seconds"*, *"List all DBC messages"*, *"Send a READ_DATA_BY_ID diagnostic request for parameter 5"*, or *"Activate the overheat fault scenario and show me the DTCs"*
-
-Example host config (OpenAI-compatible endpoint to local Ollama):
-
-```json
-{
-  "model": {
-    "type": "openai-compatible",
-    "baseUrl": "http://localhost:11434/v1",
-    "model": "llama3"
-  },
-  "mcpServers": {
-    "can-mcp-server": {
-      "serverUrl": "http://localhost:6278/sse"
-    }
-  }
-}
-```
+Full list: [CLI Reference](CLI-Reference).
 
 ## Next steps
 
-- [MCP Tools Reference](MCP-Tools-Reference) — every tool an LLM client can call
-- [Fault Injection](Fault-Injection) — make the simulated vehicle misbehave on purpose
-- [Configuration](Configuration) — environment variables that change any of the above
+- [MCP Tools Reference](MCP-Tools-Reference): every tool and prompt
+- [Fault Injection](Fault-Injection): the seven fault scenarios
+- [Recorded CAN Logs](Recorded-CAN-Logs): analyse your own recordings
+- [Real Hardware and Safety](Real-Hardware-and-Safety): connect an adapter

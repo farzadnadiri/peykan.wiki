@@ -1,89 +1,92 @@
 # MCP Tools Reference
 
-All tools are registered in `server/fastmcp_server.py::create_app()` and return typed Pydantic models (`server/schemas.py`) — MCP clients see a real `outputSchema`, not ad-hoc JSON. `duration_s`/`timeout_s` parameters are capped by `Settings.max_duration_s` (default 30s) everywhere they appear — see [Configuration](Configuration).
+All tools are registered in `server/mcp_server.py::create_app()` and return typed Pydantic models (`server/schemas.py`), so clients get a real `outputSchema` and structured results.
 
-## Passive-listening tools
+- `duration_s` / `timeout_s` are capped by `PEYKAN_MAX_DURATION_S` (default 30 s).
+- Parameters that are IDs (CAN IDs, PGNs, OBD services/PIDs, UDS services and DIDs) accept integers **or** hex strings like `"0x7E0"`; PGNs also accept catalog acronyms like `"EEC1"`.
+- Request/response tools report a `status` instead of raising: `success`, `timeout`, `error`, `negative_response` (UDS), or `blocked` (refused by the [transmit policy](Real-Hardware-and-Safety)). Check it before using the rest of the result.
 
-These read from the server's continuously-running frame history buffer (`server/live_state.py`) and return near-instantly — they never block waiting for new traffic, and won't miss frames sent between calls.
+## Reading the bus
 
-### `read_can_frames`
-```
-read_can_frames(duration_s: float = 1.0) -> List[FrameOut]
-```
-Every raw frame seen in the last `duration_s` seconds.
+These read the server's continuously running frame history (`server/live_state.py`), so they return immediately and never miss frames between calls.
 
-### `decode_can_frame`
-```
-decode_can_frame(arbitration_id: int, data: List[int]) -> DecodeResult
-```
-Decode one frame's bytes into named signals using the loaded DBC. Not tied to live traffic — pass any `arbitration_id`/`data` you like.
+| Tool | Returns |
+|---|---|
+| `read_can_frames(duration_s=1.0)` | Every raw frame from the last `duration_s` seconds |
+| `filter_frames(arbitration_id=None, signal_name=None, duration_s=1.0)` | Frames matching an ID and/or containing a decoded signal |
+| `monitor_signal(signal_name, duration_s=2.0)` | Timestamped samples of one decoded signal |
+| `get_vehicle_snapshot()` | The last value of every signal (DBC and J1939), with units, source message and `age_s`. The best first call for "what is X right now?" |
+| `decode_can_frame(arbitration_id, data)` | Decode any 11-bit frame with the loaded DBC |
 
-### `filter_frames`
-```
-filter_frames(arbitration_id: Optional[int] = None, signal_name: Optional[str] = None, duration_s: float = 1.0) -> List[FrameOut]
-```
-Like `read_can_frames`, filtered by arbitration ID and/or a decoded signal name.
+## OBD-II and the DBC diagnostic protocol
 
-### `monitor_signal`
-```
-monitor_signal(signal_name: str, duration_s: float = 2.0) -> List[SignalSample]
-```
-Timestamped samples of one decoded signal over the window.
+| Tool | Does |
+|---|---|
+| `send_obd_request(service, pid=None, timeout_s=2.0)` | OBD-II (SAE J1979) request on `0x7DF`; waits for the frame that answers it and decodes known PIDs. `service=3` returns stored DTCs. See [Diagnostics and OBD-II](Diagnostics-and-OBD) |
+| `send_diagnostic_request(service_id, parameter_id=0, data_field=0, timeout_s=2.0)` | The DBC's own UDS-style protocol; every simulated ECU answers |
 
-### `get_vehicle_snapshot`
-```
-get_vehicle_snapshot() -> VehicleSnapshot
-```
-The last known value of every signal seen so far — one entry per *signal*, not per frame — with an `age_s` freshness indicator (how long ago that value last updated). A single-call overview instead of decoding a stream of raw frames yourself. Built on the same signal tracking the dashboard uses, so it's effectively free.
+## UDS over ISO-TP
 
-## Request/response tools
+Multi-frame transport via can-isotp, UDS client via udsoncan. Default addressing is the engine ECU (request `0x7E0`, response `0x7E8`); pass `request_id` / `response_id` for others. Details: [UDS over ISO-TP](UDS-over-ISO-TP).
 
-These send something on the bus and wait for a reply, so they open (and always clean up) their own bus connection.
+| Tool | Does |
+|---|---|
+| `read_vin(timeout_s=2.0)` | VIN via OBD Mode 09 PID 02, with check-digit validation |
+| `uds_read_data(dids, request_id="0x7E0", response_id="0x7E8", timeout_s=2.0)` | ReadDataByIdentifier (0x22). `dids` is one DID or a list, e.g. `["0xF190", "0xF40C"]` |
+| `uds_read_dtcs(status_mask="0xFF", ...)` | ReadDTCInformation (0x19, by status mask): each DTC with its status bits |
+| `uds_clear_dtcs(...)` | ClearDiagnosticInformation (0x14). Changes ECU state |
 
-### `send_obd_request`
-```
-send_obd_request(service: int, pid: Optional[int] = None, timeout_s: float = 2.0) -> ObdResponse
-```
-Standard OBD-II (SAE J1979) request. Known PIDs get a decoded value (coolant temp, speed, fuel level, fuel type); Mode 03 (`service=3`) returns any active [fault-injection](Fault-Injection) DTCs. See [Diagnostics and OBD-II](Diagnostics-and-OBD) for the full PID table.
+## SAE J1939
 
-### `send_diagnostic_request`
-```
-send_diagnostic_request(service_id: int, parameter_id: int = 0, data_field: int = 0, timeout_s: float = 2.0) -> DiagnosticResult
-```
-UDS-style diagnostic request (`vehicle.dbc`'s `DIAGNOSTIC_REQUEST`). Because that message has no per-ECU target field, every request is functionally addressed to all four simulated ECUs — expect up to 4 responses. See [Diagnostics and OBD-II](Diagnostics-and-OBD) for supported service IDs.
+Details: [SAE J1939](SAE-J1939).
 
-### `activate_fault_scenario`
-```
-activate_fault_scenario(preset: Optional[str] = None, timeout_s: float = 2.0) -> FaultScenarioResult
-```
-Activate a named fault scenario (`overheat`, `abs_fault`, `low_fuel`), or clear the active one with `preset=None`. See [Fault Injection](Fault-Injection) for what each preset does and which DTCs it sets.
+| Tool | Does |
+|---|---|
+| `decode_j1939_frame(arbitration_id, data)` | Split a 29-bit ID into priority / PGN / addresses and decode known SPNs |
+| `list_j1939_pgns()` | The PGN/SPN catalog |
+| `request_j1939_pgn(pgn, timeout_s=2.0)` | Send a Request PGN (`0xEA00`) and collect decoded responses |
+| `read_j1939_dtcs(duration_s=3.0)` | Active DTCs from the latest DM1 of **every** ECU (single-frame or multi-packet), each tagged with its source address |
+
+## Recorded logs
+
+Files must be under `PEYKAN_LOG_DIR` (default: the server's working directory); `"sample"` is the bundled drive. Details: [Recorded CAN Logs](Recorded-CAN-Logs).
+
+| Tool | Does |
+|---|---|
+| `list_can_logs()` | Log files available, plus the sample |
+| `analyze_can_log(path)` | Summary: duration, IDs and rates, signal ranges, OBD and J1939 DTCs, timing gaps |
+| `get_log_signal(path, signal_name, max_points=100, message=None)` | One signal over the log, downsampled. `message` picks a source when a name occurs in several (e.g. `"J1939:EEC1"`) |
+| `replay_can_log(path, speed=1.0, loop=False)` | Replay onto the bus with original timing; live tools and the dashboard then see it. Counts as a write |
+| `stop_log_replay()` | Stop the replay and report progress |
+
+## Simulator and safety
+
+| Tool | Does |
+|---|---|
+| `activate_fault_scenario(preset=None, timeout_s=2.0)` | Activate one of the seven [fault scenarios](Fault-Injection), or clear with `preset=None`. Counts as a write |
+| `get_transmit_log(limit=20)` | The transmit policy and the most recent frames sent or blocked. See [Real Hardware and Safety](Real-Hardware-and-Safety) |
+
+## Prompts
+
+Ready-made multi-step tasks, so smaller models don't have to plan the tool sequence (in `ollmcp`, type `/diagnose_vehicle`).
+
+| Prompt | Does |
+|---|---|
+| `diagnose_vehicle` | Snapshot plus OBD, UDS and J1939 trouble codes; reports status, each issue with evidence, and next steps |
+| `explain_dtc(code)` | Explains a code and checks whether it's active now |
+| `trip_summary(duration_s=10)` | Min/avg/max RPM, throttle and speed over the window |
+| `fault_drill(preset="overheat")` | Injects a fault, diagnoses it from the evidence alone, compares, then clears it |
+| `analyze_log(path="sample")` | Investigates a recording and reports a timeline and root cause |
 
 ## Resource
 
-### `dbc_info` — `file://vehicle.dbc`
-Full DBC dump: nodes, messages (id, length, cycle time, senders), and every signal's bit layout, scale/offset, range, unit, and choices. Use this for discovery instead of guessing signal names; `mcp-can dbc-info` is the CLI equivalent for a quick look without an MCP client.
+`file://vehicle.dbc` (`dbc_info`): the full DBC: nodes, messages (ID, length, cycle time, senders) and every signal's layout, scaling, range, unit and value names.
 
-## HTTP routes (not MCP tools, but served by the same app)
+## HTTP routes
 
 | Route | Purpose |
 |---|---|
-| `GET /healthz` | Health check: 200 if the DBC loaded successfully, 503 otherwise |
-| `GET /dashboard` | The live dashboard page — see [Dashboard](Dashboard) |
-| `GET /dashboard/stream` | SSE stream backing the dashboard |
-| `GET /.well-known/oauth-authorization-server/sse`, `GET /.well-known/oauth-protected-resource` | Stub discovery endpoints so MCP Inspector's auth probing doesn't block (this server has no auth) |
-
-## Structured output
-
-Every tool's return type lives in `server/schemas.py`:
-
-| Model | Used by |
-|---|---|
-| `FrameOut` | `read_can_frames`, `filter_frames` |
-| `SignalSample` | `monitor_signal` |
-| `DecodeResult` | `decode_can_frame` |
-| `ObdResponse` | `send_obd_request` |
-| `DiagnosticEcuResponse` / `DiagnosticResult` | `send_diagnostic_request` |
-| `FaultScenarioResult` | `activate_fault_scenario` |
-| `SignalState` / `VehicleSnapshot` | `get_vehicle_snapshot` |
-
-All of them include a `status`/`message` pattern for error cases rather than raising through the MCP transport — check `status` before trusting the rest of the payload.
+| `GET /` | Redirects to `/dashboard` |
+| `GET /dashboard`, `GET /dashboard/stream` | The [dashboard](Dashboard) and its live update stream |
+| `GET /healthz` | 200 when the DBC loaded, 503 otherwise |
+| `GET /.well-known/oauth-*` | Stubs so clients probing for OAuth don't stall (the server has no auth) |

@@ -1,65 +1,60 @@
 # Fault Injection
 
-`simulator/faults.py` defines named scenario presets that force the simulator into a specific fault state on demand, instead of waiting on independent random signal generation to happen to produce one. Useful for testing an LLM client's diagnostic reasoning, or just demoing what a fault looks like without waiting.
+`simulator/faults.py` defines named fault scenarios that put the simulated vehicle into a specific fault state on demand. They're for demos, and for testing whether an AI client diagnoses correctly. Without a fault active, the simulated vehicle is healthy: no crash, doors closed, airbag system OK.
 
-## Available presets
+## Presets
 
-| Preset | Effect | DTC |
-|---|---|---|
-| `overheat` | `ENGINE_TEMP` pinned to its hottest *reportable* value (`87.5` — see [Architecture](Architecture#a-declared-range-isnt-always-an-encodable-range) for why not the DBC's declared `127.5`), `SYSTEM_STATUS` set to `FAULT_PRESENT` | `P0217` (Engine Overtemp Condition) |
-| `abs_fault` | All four `WHEEL_SPEED_FL/FR/RL/RR` stuck at `0.0`, `SYSTEM_STATUS` set to `FAULT_PRESENT` | `C0035` (Left Front Wheel Speed Sensor Circuit) |
-| `low_fuel` | `FUEL_LEVEL` pinned to `2.0` | none — a low-fuel light isn't a stored trouble code on a real vehicle either |
+| Preset | What happens | OBD-II / UDS DTC | J1939 DTC |
+|---|---|---|---|
+| `overheat` | Coolant temperature at its maximum; airbag `SYSTEM_STATUS` = `FAULT_PRESENT` | `P0217` | SPN 110 FMI 0 |
+| `abs_fault` | All four wheel-speed sensors read zero; `SYSTEM_STATUS` = `FAULT_PRESENT` | `C0035` | SPN 84 FMI 5 |
+| `low_fuel` | Fuel level critically low (no stored code, as on a real car) | | SPN 96 FMI 18 |
+| `crash` | Airbags deployed (`CRASH_DETECTED`), engine stalled and vehicle stopped, doors unlocked, driver door open, hazard lights on | `B0001` | |
+| `door_ajar` | Rear-right door reported open while driving | | |
+| `misfire` | Engine speed rough and erratic, check-engine lamp on | `P0300` | SPN 1322 FMI 31 + SPN 651 FMI 7 (sent via [BAM](SAE-J1939#multi-packet-transport-bam)) |
+| `battery_low` | Charging failure: about 11.3 V with the engine running (normal ≈ 14.2 V) | `P0562` | SPN 168 FMI 18 |
 
-`mcp-can fault list` (or the `PRESETS` dict in `faults.py`) is the source of truth if this table ever drifts from the code.
+`peykan fault list` is the source of truth if this table ever drifts.
 
-## Activating one
+## Using them
 
-**MCP tool:**
-```
-activate_fault_scenario(preset: Optional[str] = None, timeout_s: float = 2.0) -> FaultScenarioResult
-```
-`preset=None` clears the active scenario.
-
-**CLI:**
 ```bash
-mcp-can fault overheat      # activate
-mcp-can fault clear         # deactivate
-mcp-can fault list           # show presets + descriptions
+peykan fault misfire        # activate
+peykan fault clear          # deactivate
+peykan fault list           # presets with descriptions and codes
 ```
 
-Both require a simulator already running and sharing the same bus (`mcp-can demo`/`simulate`) — activation is a round trip over the bus, the same pattern `send_obd_request`/`send_diagnostic_request` use, not a direct call into the simulator's memory.
+or `activate_fault_scenario(preset)` / `activate_fault_scenario()` to clear, or the `fault_drill` prompt, which injects a fault, has the model diagnose it from the evidence alone, compares, and clears it.
 
-## How activation actually works
+Activation is a round trip over the bus: the client sends a control frame on `0x7F0` (byte 0 = the preset's position, 0 = clear), `FaultListenerThread` in the simulator applies it and acknowledges on `0x7F1`. It therefore needs a simulator on the same bus (`peykan demo`), and counts as a write under the [transmit policy](Real-Hardware-and-Safety).
 
-The CLI/MCP tool that requests a scenario change runs as a **separate process** from the one running the simulator threads (unless it's `demo`, which is still a separate function call/thread within the process, but shares the bus either way). Since there's no other shared state between them, activation goes over the bus itself:
+## How a fault reaches every protocol
 
-1. The client builds a small control frame on a dedicated arbitration ID (`FAULT_CONTROL_ID = 0x7F0`) — byte 0 is the preset's index (`0` = clear).
-2. `FaultListenerThread` (running in the simulator process, started by `run_simulator()`) receives it, updates a shared `FaultState`, and sends an acknowledgment frame on `FAULT_ACK_ID = 0x7F1`.
-3. The client waits for that ack (`timeout_s`) before reporting success.
+A preset can do two things:
 
-Once active, `SimThread` consults `FaultState.get_override(signal_name)` for every signal it encodes (checked *before* the [correlated state](Architecture#correlated-driving-state-simulatorstatepy) lookup, so an override always wins), and `OBDResponderThread` consults `FaultState.dtcs()` when answering an OBD Mode 03 request.
+- **`overrides`**: force DBC signals to values (e.g. `CRASH_DETECTED: 1`). Checked first for every signal the 11-bit simulator encodes.
+- **`state_effect`**: change the underlying driving state (e.g. speed 0 and engine off for a crash, ±250 rpm jitter for a misfire, 11.3 V for battery_low). Applied to a copy of the state before **any** protocol derives values from it: DBC signals, J1939 PGNs, OBD-II PIDs and UDS live DIDs. A crash therefore reads 0 km/h everywhere, not just in one message.
 
-## DTC encoding
+DTCs appear in OBD Mode 03, UDS 0x19 (where they stay stored as `confirmed` after the fault clears, until cleared with 0x14, see [UDS over ISO-TP](UDS-over-ISO-TP#trouble-codes-0x19-0x14)), and for engine faults in J1939 DM1.
 
-Fault presets' DTCs use the real J2012-style 2-byte wire format (the same one real OBD-II scanners use), implemented in `obd.py`:
+## Adding a preset
 
-- `encode_dtc("P0217") -> (0x02, 0x17)` — verified against the actual published encoding for that code, not just an internally-consistent roundtrip.
-- `decode_dtcs(value_bytes)` decodes a Mode 03 response's DTC bytes back into code strings; `send_obd_request`/`obd-request` with `service=3` returns them under `decoded.dtcs`.
-- A single-frame OBD response fits at most 3 DTCs (7 payload bytes: 1 for the service ID + 2 per code) — not a practical limit given each preset sets at most one.
-
-## Adding a new preset
-
-Add an entry to `PRESETS` in `faults.py`:
+Append to `PRESETS` in `faults.py`. The control frame identifies presets by position, so only ever **append**.
 
 ```python
-"my_scenario": FaultPreset(
-    name="my_scenario",
-    description="Human-readable one-liner shown by 'mcp-can fault list'.",
-    overrides={"SOME_SIGNAL": some_value},  # physical value, or choice-table int for enum signals
-    dtcs=["P1234"],  # optional
+def _coolant_leak(state: DrivingState) -> None:
+    state.engine_temp_c = min(state.engine_temp_c + 10, ENGINE_TEMP_MAX_C)
+
+"coolant_leak": FaultPreset(
+    name="coolant_leak",
+    description="One-line description shown by `peykan fault list`.",
+    overrides={},                    # DBC signal -> forced value
+    dtcs=["P0128"],                  # OBD-II / UDS codes, optional
+    state_effect=_coolant_leak,      # optional
 ),
 ```
 
-Two things worth checking before you do:
-- **Is the override value actually encodable?** `SimThread._clamp_to_encodable()` will saturate an out-of-range value rather than crash, but a value silently clamped down is a confusing thing to debug later — check the signal's bit width in `vehicle.dbc` (or `mcp-can dbc-info <message>`) first, the way `overheat`'s `87.5` was chosen deliberately rather than the DBC's declared-but-unencodable `127.5`.
-- **Does the signal name exist?** A typo in `overrides` won't error — it'll just be silently ignored by `SimThread`, since it only checks `has_override(sig.name)` per signal it's actually encoding. `tests/test_faults.py::test_every_preset_override_targets_a_real_dbc_signal` guards against this for the shipped presets; a new preset should stay covered by the same test (it iterates `PRESETS` generically).
+Then:
+- Add its J1939 codes to `J1939_FAULT_DTCS` in `simulator/j1939_runner.py`, or list it in `PRESETS_WITHOUT_J1939_DTCS`. A test fails if you do neither.
+- Check override values are encodable: a signal's declared DBC range isn't always reachable by its bit width (`ENGINE_TEMP` declares 127.5 but 8 bits at scale 0.5 / offset -40 top out at 87.5). Values are clamped rather than crashing, but a silently clamped value is confusing.
+- Override names must be real DBC signals; `tests/test_faults.py` checks every preset.

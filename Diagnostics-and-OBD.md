@@ -1,66 +1,68 @@
 # Diagnostics and OBD-II
 
-The simulator implements two independent protocols on top of the same virtual bus: standard OBD-II (SAE J1979) and a UDS-style diagnostic protocol defined in `vehicle.dbc` itself.
+The simulator answers three diagnostic protocols on the same bus:
+
+1. **OBD-II** (SAE J1979), on this page
+2. **UDS over ISO-TP**, the real ISO 14229 protocol, see [UDS over ISO-TP](UDS-over-ISO-TP)
+3. The **DBC's own UDS-style protocol**, a simplified teaching protocol defined in `vehicle.dbc`, on this page
 
 ## OBD-II (SAE J1979)
 
-Implemented in `obd.py`, answered by `OBDResponderThread` (`simulator/runner.py`) listening on `OBD_BROADCAST_ID = 0x7DF`, responding on `OBD_RESPONSE_BASE_ID = 0x7E8`. Requests/responses are single-frame ISO-TP (`[length] + payload`, padded to 8 bytes) — this is a minimal demo implementation, not a full ISO-TP stack, so multi-frame responses (like a real VIN read) aren't supported.
-
-### Supported requests
+Logic in `obd.py`; answered by `OBDResponderThread` (`simulator/runner.py`). Requests go to the functional ID `0x7DF`; the engine answers on `0x7E8`. Values come from the simulated vehicle (with any active [fault](Fault-Injection) applied), so they agree with the DBC signals and J1939.
 
 | Service | PID | Response |
 |---|---|---|
-| `0x01` (show current data) | `0x00` | Supported-PIDs bitmask |
-| `0x01` | `0x05` | Engine coolant temp (`A - 40`, hardcoded to 90°C) |
-| `0x01` | `0x0D` | Vehicle speed km/h (hardcoded to 50) |
-| `0x01` | `0x2F` | Fuel tank level % (hardcoded to 50%) |
-| `0x01` | `0x51` | Fuel type (hardcoded to gasoline) |
-| `0x03` (DTCs) | — | Any active [fault-injection](Fault-Injection) DTCs, or none |
-| `0x09` (vehicle info) | `0x00` | Supported-PIDs bitmask |
-| `0x09` | `0x0A` | ECU name (`"MCP-ECU"`, truncated to fit single-frame) |
+| `0x01` | `0x00`, `0x20`, `0x40` | Supported-PID bitmaps |
+| `0x01` | `0x05` | Coolant temperature, °C |
+| `0x01` | `0x0C` | Engine RPM |
+| `0x01` | `0x0D` | Vehicle speed, km/h |
+| `0x01` | `0x2F` | Fuel level, % |
+| `0x01` | `0x42` | Control module (battery) voltage, V |
+| `0x01` | `0x51` | Fuel type (gasoline) |
+| `0x03` | | Stored DTCs from the active fault (up to 3 in one frame) |
+| `0x09` | `0x00` | Supported-PID bitmap |
+| `0x09` | `0x02` | VIN, a 20-byte multi-frame reply, answered by the ISO-TP engine ECU, see [UDS over ISO-TP](UDS-over-ISO-TP) |
+| `0x09` | `0x0A` | ECU name (truncated to one frame) |
 
-Note Mode 01's coolant temp/speed/fuel-level PIDs are hardcoded constants, not wired to the [correlated driving state](Architecture#correlated-driving-state-simulatorstatepy) — only the DBC-based `ENGINE_STATUS`/`ABS_STATUS` frames (and thus `decode_can_frame`/`monitor_signal`/`get_vehicle_snapshot`) reflect that. This is a known gap, not a design choice — see [Roadmap](Roadmap).
+### Matching replies
 
-### DTCs (Mode 03)
+A bus carries a lot of periodic traffic, so `send_obd_request` / `peykan obd-request` don't take the next frame as the answer: they wait for a frame from a response ID (`0x7E8`–`0x7EF`) whose service byte answers the request (`service + 0x40`, or a `0x7F` negative response). On the simulator, taking the next frame returned the wrong message about 1 time in 30; on a real bus it would be most of the time.
 
-`obd.py::encode_dtc`/`decode_dtc` implement the real J2012-style 2-byte DTC wire format (category bits + 4 hex digits) — e.g. `P0217` encodes to `(0x02, 0x17)`, matching the actual published encoding for that code. `decode_response()` dispatches a Mode 03 response to `decode_dtcs()` rather than the PID-based `decode_pid_value()`, since Mode 03 responses have no PID byte at all. See [Fault Injection](Fault-Injection) for how DTCs actually get set.
+### DTC format
 
-### CLI / tool
+`obd.py::encode_dtc` / `decode_dtc` implement the SAE J2012 2-byte format: `P0217` ↔ `0x02 0x17`. Mode 03 replies are decoded into a `dtcs` list.
 
-`mcp-can obd-request --service <hex> [--pid <hex>]`, or the `send_obd_request` MCP tool. Both decode known PIDs automatically (`decoded` field).
+### Usage
 
-## UDS-style diagnostics
+```bash
+peykan obd-request --service 0x01 --pid 0x0C      # RPM
+peykan obd-request --service 0x03                 # stored DTCs
+```
 
-`vehicle.dbc` defines `DIAGNOSTIC_REQUEST` (frame `1047`) and four per-ECU `DIAGNOSTIC_RESPONSE_<ECU>` messages (`1048`–`1051`, one each for `ENGINE`/`ABS`/`AIRBAG`/`BODY_CONTROL`). Constants and shared logic live in `diagnostics.py`; the responder is `DiagnosticResponderThread` in `simulator/runner.py`.
+or the `send_obd_request` tool. Mode `0x04` (clear DTCs) and `0x08` count as write services under the [transmit policy](Real-Hardware-and-Safety).
 
-### No per-ECU addressing
+## The DBC's UDS-style protocol
 
-`DIAGNOSTIC_REQUEST` has **no target-ECU field** — it's one shared request frame. The simulator treats every request as functionally addressed to *all four* simulated ECUs, so `send_diagnostic_request`/`diag-request` may (and typically does) return more than one response. This is a property of the sample DBC, not a simulator limitation.
+`vehicle.dbc` defines a deliberately simple protocol: one request frame, `DIAGNOSTIC_REQUEST` (ID 1047), and one response frame per ECU (`DIAGNOSTIC_RESPONSE_ENGINE/ABS/AIRBAG/BODY`, IDs 1048–1051). The request has no target field, so every ECU answers each request. Logic is in `diagnostics.py`; the responder is `DiagnosticResponderThread`.
 
-### Supported services (`SERVICE_ID` choices)
+This is a teaching protocol for working with DBC-encoded diagnostics. For real ECUs use [UDS over ISO-TP](UDS-over-ISO-TP).
 
-| Service | Hex | Behavior |
-|---|---|---|
-| `START_DIAGNOSTIC_SESSION` | `0x10` | Acknowledged OK, no data |
-| `RESET_ECU` | `0x11` | Acknowledged OK, no data |
-| `READ_DATA_BY_ID` | `0x22` | Returns a deterministic-but-varying value: `(parameter_id * 37) % 0xFFFFFFFFFF` — no real per-parameter state, just enough to make different parameter IDs read back different data |
-| `ROUTINE_CONTROL` | `0x2F` | `SERVICE_NOT_SUPPORTED` |
-| `READ_MEMORY` | `0x31` | `SERVICE_NOT_SUPPORTED` |
-| `WRITE_MEMORY` | `0x30` | `SERVICE_NOT_SUPPORTED` |
-| anything unrecognized | — | `SERVICE_NOT_SUPPORTED` |
+| Service | ID | Simulator behaviour | Transmit policy |
+|---|---|---|---|
+| `START_DIAGNOSTIC_SESSION` | `0x10` | OK | read |
+| `RESET_ECU` | `0x11` | OK | write |
+| `READ_DATA_BY_ID` | `0x22` | A deterministic value derived from the parameter ID | read |
+| `ROUTINE_CONTROL` | `0x2F` | `SERVICE_NOT_SUPPORTED` | write |
+| `READ_MEMORY` | `0x31` | `SERVICE_NOT_SUPPORTED` | read |
+| `WRITE_MEMORY` | `0x32` | `SERVICE_NOT_SUPPORTED` | write |
+| anything else | | `SERVICE_NOT_SUPPORTED` | write |
 
-Logic lives in `diagnostics.py::handle_service()` — pure function, no I/O, so it's tested independent of the bus (`tests/test_diagnostics.py`).
+The numbering is this protocol's own and differs from standard UDS (`0x31` is RoutineControl in ISO 14229), so the transmit policy uses the read-only list above and treats everything else, including unknown IDs, as a write.
 
-### Response codes
+Response codes: `OK` (0x00), `GENERAL_REJECT` (0x01), `SERVICE_NOT_SUPPORTED` (0x11), `INVALID_FORMAT` (0x21), `CONDITION_NOT_CORRECT` (0x22).
 
-| Code | Hex | Meaning |
-|---|---|---|
-| `OK` | `0x00` | Success |
-| `GENERAL_REJECT` | `0x01` | Generic rejection |
-| `SERVICE_NOT_SUPPORTED` | `0x11` | Unimplemented service |
-| `INVALID_FORMAT` | `0x21` | Malformed request |
-| `CONDITION_NOT_CORRECT` | `0x22` | Precondition not met |
+```bash
+peykan diag-request --service-id 0x22 --parameter-id 0x05
+```
 
-### CLI / tool
-
-`mcp-can diag-request --service-id <hex> [--parameter-id] [--data-field]`, or the `send_diagnostic_request` MCP tool — both collect every ECU's response within `timeout`/`timeout_s`.
+or the `send_diagnostic_request` tool; both collect every ECU's reply.

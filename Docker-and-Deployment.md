@@ -1,36 +1,46 @@
 # Docker and Deployment
 
-## Single container (`Dockerfile`)
+## Docker
 
 ```bash
-docker build -t mcp-can .
-docker run -d --name mcp-can -p 6278:6278 -p 5000:5000 -p 8080:8080 mcp-can
+docker build -t peykan .
+docker run -d --name peykan -p 6278:6278 peykan
 ```
 
-Base image: `ubuntu:22.04`. Installs Python 3 + venv, copies the project to `/home/pi/MCP-Demo`, installs it editable into `/opt/venv`, runs as a non-root `appuser`. `MCP_CAN_CAN_INTERFACE=virtual`/`MCP_CAN_CAN_CHANNEL=bus0` are baked in as image env vars. A healthcheck polls TCP connectivity to port `6278` every 30s.
+Then use `http://localhost:6278/sse` and `http://localhost:6278/dashboard` as usual.
 
-> **Worth verifying before relying on this:** the image's `CMD` currently runs `mcp-can server --port 6278 & mcp-can simulate && wait` — i.e. the server and simulator as two separate process invocations inside the one container (backgrounded via shell `&`, not `mcp-can demo`). Given that the virtual CAN backend's shared state lives in the Python interpreter's own process (see [Architecture](Architecture) / [Troubleshooting](Troubleshooting)), two separate `mcp-can` process invocations don't share it regardless of whether they're in the same container — the same limitation that affects two separate *containers*. If you build this image and the dashboard/tools show no traffic, that's the likely reason; the fix would be changing the `CMD` to run `mcp-can demo --port 6278` as the single process instead.
+The image (`Dockerfile`, Ubuntu 22.04, Python 3.10) installs the pinned `requirements.txt` and the package, runs as a non-root user, and starts `peykan demo --port 6278`, so the simulator and server share one process and one virtual bus. It sets `PEYKAN_MCP_HOST=0.0.0.0` so the port mapping works (the server otherwise listens on loopback only). A health check calls `/healthz` every 30 s.
 
-## Compose (`docker/compose.yml`)
+### Compose
 
 ```bash
 cd docker
 docker compose up -d --build
 ```
 
-Runs `server` and `simulator` as **separate containers**, each built from the same `Dockerfile`/repo root, each setting `MCP_CAN_CAN_INTERFACE=virtual`/`MCP_CAN_CAN_CHANNEL=bus0`. This has the same cross-process limitation as above, just at the container level instead of the process level: separate containers definitely don't share the virtual bus unless the host provides a real shared `vcan0` interface (SocketCAN), which this compose file doesn't provision. Until that's added, expect the server container's dashboard/tools to show no traffic against the simulator container.
+One `peykan` service running `demo`. The simulator and server must stay in one container: separate containers can't share the virtual bus.
 
-**Recommended today:** use the single-container `Dockerfile` (once its `CMD` genuinely runs `mcp-can demo`, or adjust it yourself before building) rather than compose, until compose either provisions a shared `vcan0` or is collapsed to a single combined service.
+### Real hardware in a container
 
-## Real hardware / SocketCAN
+Run `peykan server` instead of `demo`, and give the container access to the adapter: for SocketCAN that means host networking (`--network host`) with the `can0` link configured on the host; for USB adapters, pass the device through. Set `PEYKAN_CAN_INTERFACE` / `PEYKAN_CAN_CHANNEL` and the transmit settings from [Real Hardware and Safety](Real-Hardware-and-Safety).
 
-Both `can_interface`/`can_channel` in `Settings` are pass-throughs to `python-can`, so `socketcan`/a real interface name works in principle — set `MCP_CAN_CAN_INTERFACE=socketcan` and `MCP_CAN_CAN_CHANNEL=<your interface, e.g. can0>`. This path isn't currently covered by an automated test or a dedicated guide in this repo (see [Roadmap](Roadmap)); if you're setting this up, `python-can`'s own [SocketCAN docs](https://python-can.readthedocs.io/en/stable/interfaces/socketcan.html) are the best reference for the OS-level `vcan0`/CAN adapter setup, since everything above that layer (DBC decoding, MCP tools, simulator protocols) is interface-agnostic.
+## Exposing the server
 
-## PyPI
+`0.0.0.0` makes the tools reachable by anyone who can reach the port, with no authentication. Inside Docker on your own machine that's fine; on a shared network, keep it behind a firewall or an authenticating reverse proxy.
 
-`.github/workflows/release.yml` builds and publishes on any `v*.*.*` tag push, via `pypa/gh-action-pypi-publish`. As of this writing, that workflow has never actually been triggered — no tags/releases exist, and the package isn't on PyPI yet. Before relying on it, confirm a `PYPI_API_TOKEN` repository secret is configured, then:
+## Releasing to PyPI
 
-```bash
-git tag v0.1.0
-git push origin v0.1.0
-```
+The package is published as [`peykan`](https://pypi.org/project/peykan/) by `.github/workflows/release.yml` when a `v*.*.*` tag is pushed. The workflow refuses to publish if the tag doesn't match `__version__` in `src/peykan/__init__.py`.
+
+Release steps:
+1. Set `__version__` in `src/peykan/__init__.py`, and move the changelog's "Unreleased" notes under a heading for the new version.
+2. Commit and push.
+3. Tag that commit and push the tag:
+   ```bash
+   git tag v0.2.1
+   git push origin v0.2.1
+   ```
+
+PyPI can take a few minutes to list a new version; `pip install --no-cache-dir peykan==0.2.1` fetches it directly.
+
+The workflow currently authenticates with a `PYPI_API_TOKEN` secret. PyPI's trusted publishing (no stored token) is an optional upgrade.

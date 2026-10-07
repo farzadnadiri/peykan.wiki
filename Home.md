@@ -1,36 +1,45 @@
-# MCP-CAN Wiki
+![Peykan: connecting AI agents to vehicle systems](https://raw.githubusercontent.com/farzadnadiri/peykan/main/docs/images/peykan-banner.jpg)
 
-**MCP-CAN** is an MCP server purpose-built to surface vehicle CAN/OBD data to an LLM/SLM. It simulates ECUs on a virtual CAN bus, decodes traffic via a DBC file, and exposes MCP tools over SSE (or streamable-HTTP) — no real hardware required by default.
+# Peykan Wiki
 
-This wiki is a deeper reference than the [README](https://github.com/farzadnadiri/MCP-CAN#readme); start there for a two-minute overview, come here for details.
+**Peykan** is an MCP (Model Context Protocol) server that gives LLMs and AI agents access to vehicle data: CAN bus frames and DBC-decoded signals, OBD-II, UDS over ISO-TP, and SAE J1939. It ships with a simulated vehicle, so you can try everything without hardware, and it can analyse recorded CAN logs or connect to a real CAN adapter behind a read-only-by-default safety policy.
+
+```bash
+pip install peykan
+peykan demo          # simulated vehicle + MCP server on http://localhost:6278
+```
+
+This wiki is the detailed reference; the [README](https://github.com/farzadnadiri/peykan#readme) is the two-minute overview.
 
 ## Where to start
 
 | If you want to... | Go to |
 |---|---|
-| Install it and run your first simulated vehicle | [Installation](Installation) → [Quickstart](Quickstart) |
-| Understand how the pieces fit together | [Architecture](Architecture) |
-| See every MCP tool an LLM client can call | [MCP Tools Reference](MCP-Tools-Reference) |
-| See every `mcp-can` CLI command | [CLI Reference](CLI-Reference) |
-| Force a specific fault scenario for testing/demos | [Fault Injection](Fault-Injection) |
-| Understand the OBD-II / UDS diagnostic simulation | [Diagnostics and OBD-II](Diagnostics-and-OBD) |
-| Configure via environment variables | [Configuration](Configuration) |
+| Install it and run a simulated vehicle | [Installation](Installation) → [Quickstart](Quickstart) |
+| Connect Claude Desktop, VS Code, Cursor, Ollama or MCP Inspector | [Connecting MCP Clients](Connecting-MCP-Clients) |
+| See every tool and prompt an AI client can use | [MCP Tools Reference](MCP-Tools-Reference) |
+| See every `peykan` command | [CLI Reference](CLI-Reference) |
+| Analyse a recorded `.asc` / `.blf` / `.trc` / candump log | [Recorded CAN Logs](Recorded-CAN-Logs) |
+| Read VINs, data identifiers and DTCs over UDS | [UDS over ISO-TP](UDS-over-ISO-TP) |
+| Work with trucks and buses (29-bit IDs, PGNs, DM1) | [SAE J1939](SAE-J1939) |
+| Connect a real CAN adapter safely | [Real Hardware and Safety](Real-Hardware-and-Safety) |
+| Make the simulated vehicle misbehave on purpose | [Fault Injection](Fault-Injection) |
+| Understand OBD-II and the DBC diagnostic protocol | [Diagnostics and OBD-II](Diagnostics-and-OBD) |
+| Configure it with environment variables | [Configuration](Configuration) |
 | Use the live web dashboard | [Dashboard](Dashboard) |
 | Run it in Docker | [Docker and Deployment](Docker-and-Deployment) |
-| Contribute, run tests, or add a tool | [Development and Testing](Development-and-Testing) |
+| Understand how it's built | [Architecture](Architecture) |
+| Contribute or run the tests | [Development and Testing](Development-and-Testing) |
 | Fix something that isn't working | [Troubleshooting](Troubleshooting) |
-| See what's planned next | [Roadmap](Roadmap) |
+| See what's planned | [Roadmap](Roadmap) |
 
-## What this project actually is
+## What's in the box
 
-Three cooperating pieces, all talking over one CAN bus (virtual by default, real hardware/SocketCAN optionally):
-
-1. **ECU simulator** (`mcp-can simulate`) — background threads that encode and send CAN frames for `ENGINE_STATUS`, `ABS_STATUS`, `AIRBAG_STATUS`, `BODY_STATUS`, plus responders for OBD-II (SAE J1979) and a UDS-style diagnostic protocol. Signal values aren't independently random — a small correlated "driving state" model ties RPM, throttle, speed, temperature and fuel together (see [Architecture](Architecture)), and named [fault scenarios](Fault-Injection) can override them on demand.
-2. **MCP server** (`mcp-can server`) — a [FastMCP](https://github.com/modelcontextprotocol) app exposing [tools and a DBC resource](MCP-Tools-Reference) over SSE or streamable-HTTP, plus a read-only live [dashboard](Dashboard).
-3. **CLI** (`mcp-can ...`) — a Typer app mirroring most of the MCP tool surface for direct terminal use, independent of any MCP client.
-
-`mcp-can demo` runs the simulator and server together in one process — the recommended way to actually see data flow, since `python-can`'s virtual backend doesn't reliably share bus state across separate OS processes (see [Troubleshooting](Troubleshooting)).
+- **MCP server** (`peykan server`): 22 tools, 5 prompts and a DBC resource over SSE, streamable HTTP or stdio, plus a live [dashboard](Dashboard).
+- **Simulated vehicle** (`peykan simulate`): four 11-bit ECUs from a DBC, OBD-II and UDS responders, a J1939 engine/brake/cluster side, all driven by one consistent driving model, with seven [fault scenarios](Fault-Injection).
+- **CLI** (`peykan ...`): the same capabilities from a terminal, plus log recording and replay.
+- `peykan demo` runs the simulator and server in one process, which is what you want on a laptop (see [Troubleshooting](Troubleshooting#no-frames--tools-return-nothing)).
 
 ## Scope
 
-Explicitly educational/prototyping: a compact, readable reference for wiring an LLM up to CAN/OBD data over MCP, not a certified automotive tool. License is MIT — see the [LICENSE](https://github.com/farzadnadiri/MCP-CAN/blob/main/LICENSE) file.
+Built for learning, prototyping and AI-assisted diagnostics experiments. It is not a certified automotive tool; on a real vehicle, keep the default read-only policy unless you know exactly what a request does. MIT licensed, see [LICENSE](https://github.com/farzadnadiri/peykan/blob/main/LICENSE).
